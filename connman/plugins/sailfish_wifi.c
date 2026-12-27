@@ -2874,9 +2874,22 @@ static gboolean wifi_device_can_active_scan(struct wifi_device *dev)
 		(dev->hidden_connect || !wifi_device_actually_connecting(dev));
 }
 
+/*
+ * An established connection does not need periodic discovery while the
+ * display is off and the device is locked. Keep manual scans, connection
+ * recovery and hidden network connection requests available.
+ */
+static gboolean wifi_device_pause_autoscan(struct wifi_device *dev)
+{
+	return !dev->screen_active && !dev->hidden_connect &&
+		dev->selected &&
+		dev->selected->state == WIFI_NETWORK_CONNECTED;
+}
+
 static gboolean wifi_device_can_autoscan(struct wifi_device *dev)
 {
-	return wifi_device_can_scan(dev) &&
+	return !wifi_device_pause_autoscan(dev) &&
+		wifi_device_can_scan(dev) &&
 		/* Do not autoscan too often */
 		!dev->autoscan_holdoff_timer_id &&
 		/* Do not autoscan when network is (actually) connecting */
@@ -2897,6 +2910,15 @@ static void wifi_device_autoscan_reset(struct wifi_device *dev)
 	if (dev->autoscan_interval_sec > WIFI_AUTOSCAN_MIN_SEC) {
 		DBG("resetting autoscan");
 		dev->autoscan_interval_sec = WIFI_AUTOSCAN_MIN_SEC;
+	}
+}
+
+static void wifi_device_autoscan_pause(struct wifi_device *dev)
+{
+	wifi_device_autoscan_reset(dev);
+	if (dev->autoscan_holdoff_timer_id) {
+		g_source_remove(dev->autoscan_holdoff_timer_id);
+		dev->autoscan_holdoff_timer_id = 0;
 	}
 }
 
@@ -2922,6 +2944,11 @@ static gboolean wifi_device_autoscan_repeat(gpointer data)
 
 static void wifi_device_autoscan_schedule_next(struct wifi_device *dev)
 {
+	if (wifi_device_pause_autoscan(dev)) {
+		wifi_device_autoscan_pause(dev);
+		return;
+	}
+
 	DBG("next autoscan in %u sec", dev->autoscan_interval_sec);
 
 	/*
@@ -2952,6 +2979,15 @@ static void wifi_device_autoscan_schedule_next(struct wifi_device *dev)
 
 static void wifi_device_scan_check(struct wifi_device *dev)
 {
+	if (wifi_device_pause_autoscan(dev)) {
+		wifi_device_autoscan_pause(dev);
+
+		/* Discard an unstarted autoscan, but allow in-flight scan
+		 * sequences and explicit manual scans to finish normally. */
+		if (dev->scan_state == WIFI_SCAN_SCHEDULED_AUTO)
+			dev->scan_state = WIFI_SCAN_NONE;
+	}
+
 	if (dev->scan_state == WIFI_SCAN_NONE &&
 			!dev->autoscan_start_timer_id &&
 				wifi_device_can_autoscan(dev)) {
@@ -3038,6 +3074,12 @@ static void wifi_device_scan_requested(struct wifi_device *dev)
 
 static void wifi_device_scan_request(struct wifi_device *dev, gboolean manual)
 {
+	/* Do not promote explicit manual scans to autoscan while idle. */
+	if (!manual && wifi_device_pause_autoscan(dev)) {
+		wifi_device_scan_check(dev);
+		return;
+	}
+
 	if (dev->scan_state == WIFI_SCAN_NONE) {
 		DBG("scheduling %sscan", manual ? "manual " : "auto");
 		dev->scan_state = manual ?
@@ -4845,6 +4887,10 @@ static void wifi_device_update_screen_state(struct wifi_device *dev)
 			g_source_remove(dev->autoscan_restart_id);
 			dev->autoscan_restart_id = 0;
 		}
+
+		/* Cancel wake-capable timers as soon as the device is locked. */
+		if (!active && wifi_device_pause_autoscan(dev))
+			wifi_device_scan_check(dev);
 	}
 }
 
