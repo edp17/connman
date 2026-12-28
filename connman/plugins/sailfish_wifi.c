@@ -19,6 +19,7 @@
 #include <config.h>
 #endif
 
+#include <connman/dbus.h>
 #include <connman/storage.h>
 #include <connman/wakeup_timer.h>
 #include "connman.h"
@@ -52,6 +53,9 @@
 
 #define WIFI_SERVICE_PREFIX "wifi_"
 #define NETWORK_BGSCAN "simple:30:-65:300"
+#define NETWORK_BGSCAN_STANDBY_FORMAT "simple:30:-65:%u"
+#define NETWORK_BGSCAN_STRONG_MIN (301)
+#define NETWORK_BGSCAN_STRONG_MAX (1800)
 #define WIFI_BSSID_LEN 6
 #define MAX_HANDSHAKE_RETRIES 5
 
@@ -142,6 +146,7 @@ enum network_interface_events {
 	NETWORK_INTERFACE_EVENT_PRESENT,
 	NETWORK_INTERFACE_EVENT_STATE,
 	NETWORK_INTERFACE_EVENT_BSS,
+	NETWORK_INTERFACE_EVENT_CURRENT_NETWORK,
 	NETWORK_INTERFACE_EVENT_EAP,
 	NETWORK_INTERFACE_EVENT_COUNT
 };
@@ -208,6 +213,11 @@ struct wifi_network {
 	struct wifi_device *dev;
 	struct connman_network *network;
 	struct signalpoll *signalpoll;
+	/* Independent of the asynchronous connection/disconnection call. */
+	DBusPendingCall *bgscan_pending;
+	char *bgscan_path;
+	gboolean bgscan_standby;
+	gboolean bgscan_managed;
 	gulong signalpoll_average_id;
 	guint disconnect_timer_id;
 	char *ident;
@@ -770,8 +780,168 @@ static void wifi_network_disconnect_timeout_cancel(struct wifi_network *net)
 	}
 }
 
+static void wifi_network_bgscan_cancel(struct wifi_network *net)
+{
+	if (net->bgscan_pending) {
+		dbus_pending_call_cancel(net->bgscan_pending);
+		dbus_pending_call_unref(net->bgscan_pending);
+		net->bgscan_pending = NULL;
+	}
+	g_clear_pointer(&net->bgscan_path, g_free);
+}
+
+static void wifi_network_bgscan_done(DBusPendingCall *pending, void *data)
+{
+	struct wifi_network *net = data;
+	DBusMessage *reply = dbus_pending_call_steal_reply(pending);
+
+	net->bgscan_pending = NULL;
+	if (!reply || dbus_message_get_type(reply) != DBUS_MESSAGE_TYPE_METHOD_RETURN) {
+		connman_warn("WiFi standby bgscan update failed: %s",
+			reply ? dbus_message_get_error_name(reply) : "no reply");
+		/* Retry only on another relevant state event, never on a timer. */
+		g_clear_pointer(&net->bgscan_path, g_free);
+	} else {
+		DBG("bgscan policy %s applied", net->bgscan_standby ?
+			"standby" : "normal");
+	}
+	if (reply)
+		dbus_message_unref(reply);
+	dbus_pending_call_unref(pending);
+}
+
+/*
+ * Set only the bgscan property on the current supplicant network.
+ * wpa_supplicant applies this to its running bgscan module without a
+ * reassociation. The existing CQM signal monitor handles weak signals.
+ */
+static DBusMessage *wifi_network_bgscan_message(const char *path,
+							const char *value)
+{
+	const char *iface = "fi.w1.wpa_supplicant1.Network";
+	const char *prop = "Properties";
+	const char *key = "bgscan";
+	DBusMessageIter iter, variant, dict, entry, str;
+	DBusMessage *msg = dbus_message_new_method_call(
+		"fi.w1.wpa_supplicant1", path,
+		DBUS_INTERFACE_PROPERTIES, "Set");
+
+	if (!msg)
+		return NULL;
+
+	dbus_message_set_auto_start(msg, FALSE);
+	dbus_message_iter_init_append(msg, &iter);
+	if (!dbus_message_iter_append_basic(&iter, DBUS_TYPE_STRING, &iface) ||
+	    !dbus_message_iter_append_basic(&iter, DBUS_TYPE_STRING, &prop) ||
+	    !dbus_message_iter_open_container(&iter, DBUS_TYPE_VARIANT,
+						"a{sv}", &variant))
+		goto failed;
+	if (!dbus_message_iter_open_container(&variant, DBUS_TYPE_ARRAY,
+						"{sv}", &dict))
+		goto abandon_variant;
+	if (!dbus_message_iter_open_container(&dict, DBUS_TYPE_DICT_ENTRY,
+						NULL, &entry))
+		goto abandon_dict;
+	if (!dbus_message_iter_append_basic(&entry, DBUS_TYPE_STRING, &key) ||
+	    !dbus_message_iter_open_container(&entry, DBUS_TYPE_VARIANT,
+						"s", &str))
+		goto abandon_entry;
+	if (!dbus_message_iter_append_basic(&str, DBUS_TYPE_STRING, &value) ||
+	    !dbus_message_iter_close_container(&entry, &str))
+		goto abandon_str;
+	if (!dbus_message_iter_close_container(&dict, &entry))
+		goto abandon_entry;
+	if (!dbus_message_iter_close_container(&variant, &dict))
+		goto abandon_dict;
+	if (!dbus_message_iter_close_container(&iter, &variant))
+		goto abandon_variant;
+	return msg;
+
+abandon_str:
+	dbus_message_iter_abandon_container_if_open(&entry, &str);
+abandon_entry:
+	dbus_message_iter_abandon_container_if_open(&dict, &entry);
+abandon_dict:
+	dbus_message_iter_abandon_container_if_open(&variant, &dict);
+abandon_variant:
+	dbus_message_iter_abandon_container_if_open(&iter, &variant);
+failed:
+	dbus_message_unref(msg);
+	return NULL;
+}
+
+static void wifi_network_bgscan_update(struct wifi_network *net)
+{
+	struct wifi_device *dev = net->dev;
+	GSupplicantInterface *iface = net->iface;
+	unsigned int interval = connman_setting_get_uint(
+					CONF_WIFI_STANDBY_BGSCAN_INTERVAL);
+	gboolean standby;
+	const char *path;
+	char *value;
+	DBusMessage *msg;
+	DBusConnection *connection;
+	DBusPendingCall *pending = NULL;
+
+	/* Disabled by default. Do not change WPS or tethering behavior. */
+	if (interval < NETWORK_BGSCAN_STRONG_MIN ||
+	    interval > NETWORK_BGSCAN_STRONG_MAX || !net->bgscan_managed ||
+	    net->state != WIFI_NETWORK_CONNECTED || dev->selected != net ||
+	    !iface || !iface->valid || !iface->present ||
+	    iface->state != GSUPPLICANT_INTERFACE_STATE_COMPLETED)
+		return;
+
+	path = iface->current_network;
+	if (!path || !strcmp(path, "/"))
+		return;
+
+	/* Unknown MCE state means keep the normal roaming policy. */
+	standby = dev->mce_display->valid && dev->mce_tklock->valid &&
+		!dev->screen_active;
+	if (!g_strcmp0(net->bgscan_path, path) &&
+			net->bgscan_standby == standby)
+		return;
+
+	/* Both writes use the same D-Bus connection, preserving their order. */
+	wifi_network_bgscan_cancel(net);
+	value = standby ? g_strdup_printf(NETWORK_BGSCAN_STANDBY_FORMAT,
+					interval) : g_strdup(NETWORK_BGSCAN);
+	msg = wifi_network_bgscan_message(path, value);
+	connection = connman_dbus_get_connection();
+	if (msg && connection &&
+	    dbus_connection_send_with_reply(connection, msg, &pending, 5000) &&
+	    pending) {
+		net->bgscan_path = g_strdup(path);
+		net->bgscan_standby = standby;
+		net->bgscan_pending = pending;
+		if (!dbus_pending_call_set_notify(pending,
+				wifi_network_bgscan_done, net, NULL)) {
+			wifi_network_bgscan_cancel(net);
+			connman_warn("WiFi bgscan: failed to register D-Bus reply");
+		} else {
+			DBG("requested bgscan %s", value);
+		}
+	} else {
+		connman_warn("WiFi bgscan: failed to send D-Bus update");
+	}
+	if (msg)
+		dbus_message_unref(msg);
+	g_free(value);
+}
+
+static void wifi_network_bgscan_current_network_changed(
+					GSupplicantInterface *iface, void *data)
+{
+	struct wifi_network *net = data;
+
+	if (net->iface == iface)
+		wifi_network_bgscan_update(net);
+}
+
 static void wifi_network_drop_interface(struct wifi_network *net)
 {
+	wifi_network_bgscan_cancel(net);
+	net->bgscan_managed = FALSE;
 	if (net->iface) {
 		gsupplicant_interface_remove_all_handlers(net->iface,
 							net->iface_event_id);
@@ -1165,6 +1335,7 @@ static void wifi_network_set_state(struct wifi_network *net,
 			 * out too early.
 			 */
 			net->handshake_retries = 0;
+			wifi_network_bgscan_update(net);
 			connman_network_set_associating(net->network, FALSE);
 			connman_network_set_connected(net->network, TRUE);
 			break;
@@ -1353,6 +1524,8 @@ static void wifi_network_interface_completed(struct wifi_network *net)
 	wifi_network_disconnect_timeout_cancel(net);
 	if (net->state == WIFI_NETWORK_WAITING_FOR_COMPLETE) {
 		wifi_network_set_state(net, WIFI_NETWORK_CONNECTED);
+	} else if (net->state == WIFI_NETWORK_CONNECTED) {
+		wifi_network_bgscan_update(net);
 	}
 }
 
@@ -1824,6 +1997,7 @@ static GHashTable *wifi_network_init_connect_params(struct wifi_network *net,
 	params->ssid = bss_data->ssid;
 	params->scan_ssid = 1;
 	params->bgscan = NETWORK_BGSCAN;
+	net->bgscan_managed = TRUE;
 	params->mode = GSUPPLICANT_OP_MODE_INFRA;
 	params->security = gsupplicant_bss_security(bss_data->bss);
 	params->keymgmt = gsupplicant_bss_keymgmt(bss_data->bss);
@@ -2094,6 +2268,11 @@ static int wifi_network_connect(struct wifi_network *net)
 				gsupplicant_interface_add_handler(net->iface,
 				GSUPPLICANT_INTERFACE_PROPERTY_CURRENT_BSS,
 				wifi_network_current_bss_changed, net);
+
+			net->iface_event_id[NETWORK_INTERFACE_EVENT_CURRENT_NETWORK] =
+				gsupplicant_interface_add_handler(net->iface,
+					GSUPPLICANT_INTERFACE_PROPERTY_CURRENT_NETWORK,
+					wifi_network_bgscan_current_network_changed, net);
 
 			net->iface_event_id[NETWORK_INTERFACE_EVENT_EAP] =
 				gsupplicant_interface_add_eap_status_handler(
@@ -4892,6 +5071,9 @@ static void wifi_device_update_screen_state(struct wifi_device *dev)
 		if (!active && wifi_device_pause_autoscan(dev))
 			wifi_device_scan_check(dev);
 	}
+	/* Also handle validity changes of the MCE proxies. */
+	if (dev->selected)
+		wifi_network_bgscan_update(dev->selected);
 }
 
 static void wifi_device_display_event(MceDisplay *display, void *data)

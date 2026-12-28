@@ -1,6 +1,6 @@
 Name:       connman
 Summary:    Connection Manager
-Version:    1.40+git26.6+i9100.1
+Version:    1.40+git26.6+i9100.2
 Release:    1
 License:    GPLv2
 URL:        http://connman.net/

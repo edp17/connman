@@ -85,6 +85,7 @@ extern "C" {
 #define CONF_TETHERING_MDNS_CONFIGURATION       "TetheringmDNSConfiguration"
 #define CONF_IPV6_PRIVACY_USE_SYSTEM_DEFAULT    "IPv6PrivacyUseSystemDefault"
 
+#define CONF_WIFI_STANDBY_BGSCAN_INTERVAL       "WifiStandbyBgscanInterval"
 #define CONF_WIFI_WPA3_SUPPORT                  "WifiWPA3Support"
 #define CONF_WIFI_WPA3_SAE_PWE                  "WifiWPA3SAEPWE"
 #define CONF_WIFI_WPA3_SAE_CHECK_MFP            "WifiWPA3SAECheckMFP"

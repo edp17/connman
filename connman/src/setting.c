@@ -1280,6 +1280,15 @@ static struct config_option config_options[] = {
 		.error_cb = NULL,
 		.multiplier = 0
 	},
+	/* "WifiStandbyBgscanInterval" */
+	{
+		.opt_key = CONF_WIFI_STANDBY_BGSCAN_INTERVAL,
+		.opt_type = CONF_TYPE_UINT,
+		.opt_return_type = CONF_TYPE_UINT,
+		.default_val.uint_val = 0,
+		.error_cb = NULL,
+		.multiplier = 1
+	},
 	/* "WifiWPA3Support" */
 	{
 		.opt_key = CONF_WIFI_WPA3_SUPPORT,

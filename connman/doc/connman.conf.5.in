@@ -263,6 +263,15 @@ set.
 .TP
 Default value is false.
 .TP
+.BI WifiStandbyBgscanInterval= seconds
+For the Sailfish WiFi plugin, use this strong-signal background scan
+interval while the display is off and the device is locked. The weak-signal
+interval remains 30 seconds and the threshold remains -65 dBm. On wake,
+restore the normal 300-second strong-signal interval. Values from 301 to
+1800 seconds are accepted; 0 (the default) disables this optimization.
+Driver signal monitoring is needed for prompt weak-signal transitions.
+Manual scans and connection recovery are not changed.
+.TP
 .BI WifiWPA3Support= string
 The maximum level of WPA3 the device supports. Acceptable values are:
 "full" = full WPA3 SAE support, "mixed" = WPA2+WPA3 mixed is supported at
